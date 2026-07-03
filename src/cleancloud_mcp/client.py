@@ -1,4 +1,4 @@
-"""Async HTTP client for Cleancloud.
+"""Async HTTP client for CleanCloud.
 
 Built on industry-leading patterns (encode/httpx, stripe-python, authlib,
 boto3):
@@ -10,9 +10,17 @@ boto3):
 - **Application-level retry** with exponential backoff + full jitter on 429
   and 5xx responses, honoring the ``Retry-After`` header.
 
-Fill in the auth section below based on your SaaS — OAuth 2 client_credentials,
-authorization-code, API key, two-key (developer + customer), etc.
+CleanCloud API specifics:
+- All endpoints are ``POST https://cleancloudapp.com/api/<name>`` with the
+  ``api_token`` and parameters in the JSON body (NOT headers, NOT query).
+- Response is always JSON. A non-2xx HTTP status indicates an auth or
+  server error; success but empty result (``{}``) indicates no matches.
+- Public endpoint catalog: ``addOrder``, ``loginCustomer``, ``getOrderSummary``,
+  ``getInvoices``, ``getOrders``, ``getPayments``, ``getBusinessAccounts``,
+  ``dates-get``, ``repeat-pickup-get``, ``repeat-pickup-delete``. See
+  https://cleancloudapp.com/api for the full list.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -28,23 +36,22 @@ import structlog
 
 from . import __version__
 from .exceptions import (
-    CleancloudAPIError,
-    CleancloudAuthError,
-    CleancloudConnectionError,
-    CleancloudError,
-    CleancloudNotFoundError,
-    CleancloudRateLimitError,
+    CleanCloudAPIError,
+    CleanCloudAuthError,
+    CleanCloudConnectionError,
+    CleanCloudError,
+    CleanCloudNotFoundError,
+    CleanCloudRateLimitError,
 )
-
 
 log = structlog.get_logger(__name__)
 
 
 # --- Configuration constants -----------------------------------------------
 
-DEFAULT_BASE_URL = "https://api.example.com"
+DEFAULT_BASE_URL = "https://cleancloudapp.com"
 DEFAULT_TIMEOUT = 30.0
-API_PATH_PREFIX = "/api/v1"
+API_PATH_PREFIX = "/api"
 
 # Connection pool sizing — httpx best practice
 DEFAULT_MAX_CONNECTIONS = 100
@@ -59,15 +66,20 @@ DEFAULT_MAX_RETRY_DELAY = 30.0
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
-# --- HTTP status → exception dispatch ---------------------------------------
+# --- HTTP status -> exception dispatch ---------------------------------------
 #
 # Single source of truth for "given an HTTP status code, which typed exception
 # do we raise?". Each entry is (matcher, ExceptionClass, message_builder).
 # Adding a new status code = one row, no new if/elif branches.
 #
-# Customize per SaaS: replace `_msg_auth_403` body, etc. Add or remove rows
-# to match the upstream API's failure surface.
-
+# CleanCloud returns:
+#   200 OK with body      -> success
+#   401/403                -> auth failure (bad api_token, missing scope)
+#   404                    -> endpoint not found
+#   429                    -> rate limited (rare; mainly burst protection)
+#   5xx                    -> upstream issue
+# CleanCloud does not consistently return 404 for "no matching record" —
+# it returns 200 with an empty body or ``{"error": "..."}`` text.
 
 from collections.abc import Callable  # noqa: E402  (placed here for top-down readability)
 
@@ -100,35 +112,36 @@ def _parse_retry_after(response: httpx.Response) -> float | None:
 
 
 def _msg_not_found(r: httpx.Response) -> str:
-    return f"Cleancloud resource not found: {r.url}"
+    return f"CleanCloud endpoint not found: {r.url}"
 
 
 def _msg_auth(r: httpx.Response) -> str:
     return (
-        f"Cleancloud rejected the request (HTTP {r.status_code}). "
-        "Check your credentials and scopes."
+        f"CleanCloud rejected the request (HTTP {r.status_code}). "
+        "Check CLEANCLOUD_API_TOKEN (Admin > Pickup and Delivery > API) "
+        "and ensure the account has API access enabled."
     )
 
 
 def _msg_rate_limit(_: httpx.Response) -> str:
-    return "Cleancloud rate limit hit (HTTP 429). Slow down."
+    return "CleanCloud rate limit hit (HTTP 429). Slow down."
 
 
 def _msg_server_error(r: httpx.Response) -> str:
-    return f"Cleancloud server error (HTTP {r.status_code})"
+    return f"CleanCloud server error (HTTP {r.status_code})"
 
 
 _STATUS_DISPATCH: list[
     tuple[
         Callable[[int], bool],
-        type[CleancloudError],
+        type[CleanCloudError],
         Callable[[httpx.Response], str],
     ]
 ] = [
-    (lambda c: c == 404, CleancloudNotFoundError, _msg_not_found),
-    (lambda c: c in (401, 403), CleancloudAuthError, _msg_auth),
-    (lambda c: c == 429, CleancloudRateLimitError, _msg_rate_limit),
-    (lambda c: 500 <= c < 600, CleancloudAPIError, _msg_server_error),
+    (lambda c: c == 404, CleanCloudNotFoundError, _msg_not_found),
+    (lambda c: c in (401, 403), CleanCloudAuthError, _msg_auth),
+    (lambda c: c == 429, CleanCloudRateLimitError, _msg_rate_limit),
+    (lambda c: 500 <= c < 600, CleanCloudAPIError, _msg_server_error),
 ]
 
 
@@ -139,35 +152,43 @@ def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
     """Exponential backoff with full jitter, clamped to [0.5, 30] seconds."""
     if retry_after is not None:
         return min(float(retry_after), DEFAULT_MAX_RETRY_DELAY)
-    delay = min(DEFAULT_BASE_RETRY_DELAY * (2 ** attempt), DEFAULT_MAX_RETRY_DELAY)
+    delay = min(DEFAULT_BASE_RETRY_DELAY * (2**attempt), DEFAULT_MAX_RETRY_DELAY)
     return float(delay * random.uniform(0.5, 1.0))  # full jitter
 
 
-class CleancloudClient:
-    """Async client for Cleancloud's REST API.
+class CleanCloudClient:
+    """Async client for CleanCloud's POS API.
 
-    Replace the ``__init__`` parameters with whatever auth scheme your SaaS
-    uses (OAuth 2 client_credentials, OAuth 2 authorization-code, API key,
-    two-key developer+customer, bearer token, etc.).
+    CleanCloud is the leading all-in-one POS + operations platform for
+    laundromats, dry cleaners, shoe-repair and alterations businesses
+    worldwide (2,500+ customers in 90+ countries). The API is a flat
+    set of POST endpoints at ``https://cleancloudapp.com/api/<name>`` with
+    the ``api_token`` and any parameters in the JSON body.
+
+    Auth: a single ``api_token`` issued from the dashboard at
+    ``Admin > Pickup and Delivery > API``. The token is sent on every
+    request as part of the JSON body (NOT a header).
     """
 
     def __init__(
         self,
-        api_key: str | None = None,
+        api_token: str | None = None,
         *,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
     ) -> None:
-        api_key = api_key or os.environ.get("CLEANCLOUD_API_KEY")
+        api_token = api_token or os.environ.get("CLEANCLOUD_API_TOKEN")
 
-        if not api_key:
-            raise CleancloudAuthError(
-                "Cleancloud credentials missing. Set CLEANCLOUD_API_KEY."
+        if not api_token:
+            raise CleanCloudAuthError(
+                "CleanCloud credentials missing. Set CLEANCLOUD_API_TOKEN "
+                "(get it from Admin > Pickup and Delivery > API in your "
+                "CleanCloud dashboard).",
             )
 
-        assert api_key is not None
-        self._api_key: str = api_key
+        assert api_token is not None
+        self._api_token: str = api_token
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._max_retries = max_retries
@@ -192,7 +213,7 @@ class CleancloudClient:
             limits=limits,
             transport=transport,
             headers={
-                "User-Agent": f"cleancloud_mcp/{__version__}",
+                "User-Agent": f"cleancloud-mcp/{__version__}",
                 "Accept": "application/json",
             },
             follow_redirects=False,
@@ -200,7 +221,7 @@ class CleancloudClient:
 
     # --- Context manager ------------------------------------------------------
 
-    async def __aenter__(self) -> CleancloudClient:
+    async def __aenter__(self) -> CleanCloudClient:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -214,62 +235,69 @@ class CleancloudClient:
 
     def _build_url(
         self,
-        path: str,
+        endpoint: str,
         params: dict[str, Any] | None,
     ) -> str:
-        """Compose full URL with regular params."""
+        """Compose full URL.
+
+        CleanCloud's API is POST-only with parameters in the JSON body, not the
+        query string. We still expose an optional ``params`` argument for the
+        rare case the caller wants to debug by inspecting the query string.
+        """
         if not params:
-            return f"{API_PATH_PREFIX}{path}"
-        # Drop None values; urlencode handles the rest.
+            return f"{API_PATH_PREFIX}/{endpoint}"
         clean = {k: str(v) for k, v in params.items() if v is not None}
         query = urlencode(clean, doseq=True)
-        return f"{API_PATH_PREFIX}{path}?{query}" if query else f"{API_PATH_PREFIX}{path}"
+        return f"{API_PATH_PREFIX}/{endpoint}?{query}" if query else f"{API_PATH_PREFIX}/{endpoint}"
 
     async def _request(
         self,
-        method: str,
-        path: str,
-        *,
+        endpoint: str,
         params: dict[str, Any] | None = None,
-        json: Any = None,
     ) -> Any:
-        """Issue an authenticated request with retry on transient errors."""
-        url_path = self._build_url(path, params)
+        """Issue a POST request to ``/api/<endpoint>`` with ``api_token`` in body.
+
+        CleanCloud's API is uniformly POST with a JSON body containing the
+        api_token plus any caller parameters. Successful responses return a
+        JSON object; ``{"error": "..."}`` shapes are surfaced as
+        ``CleanCloudAPIError`` so callers don't have to inspect shapes.
+        """
+        url_path = self._build_url(endpoint, params)
         full_url = f"{self._base_url}{url_path}"
 
-        last_exc: CleancloudError | None = None
-        for attempt in range(self._max_retries + 1):
-            headers = {"Authorization": f"Bearer {self._api_key}"}
-            if json is not None:
-                headers["Content-Type"] = "application/json"
+        # api_token is always part of the body — the API does not accept
+        # Authorization headers or query-string tokens.
+        body: dict[str, Any] = {"api_token": self._api_token}
+        if params:
+            body.update(params)
 
-            log.info("request.start", method=method, path=url_path, attempt=attempt)
+        last_exc: CleanCloudError | None = None
+        for attempt in range(self._max_retries + 1):
+            headers = {"Content-Type": "application/json"}
+
+            log.info("request.start", endpoint=endpoint, attempt=attempt)
             t0 = time.monotonic()
             try:
-                response = await self._client.request(
-                    method, full_url, json=json, headers=headers
-                )
+                response = await self._client.post(full_url, json=body, headers=headers)
             except httpx.HTTPError as exc:
                 duration_ms = (time.monotonic() - t0) * 1000
                 log.warning(
                     "request.connection_error",
-                    method=method,
-                    path=url_path,
+                    endpoint=endpoint,
                     error=str(exc),
                     duration_ms=round(duration_ms, 1),
                 )
                 if attempt < self._max_retries:
                     await asyncio.sleep(_retry_delay(attempt))
                     continue
-                raise CleancloudConnectionError(
-                    f"Network failure calling Cleancloud {method} {url_path}: {exc}",
+                raise CleanCloudConnectionError(
+                    f"Network failure calling CleanCloud POST /{endpoint}: {exc}",
                 ) from exc
 
             duration_ms = (time.monotonic() - t0) * 1000
             log.info(
                 "request.end",
-                method=method,
-                path=url_path,
+                endpoint=endpoint,
                 status=response.status_code,
                 duration_ms=round(duration_ms, 1),
             )
@@ -278,8 +306,7 @@ class CleancloudClient:
                 delay = _retry_delay(attempt, _parse_retry_after(response))
                 log.warning(
                     "request.retry",
-                    method=method,
-                    path=url_path,
+                    endpoint=endpoint,
                     status=response.status_code,
                     attempt=attempt,
                     delay=round(delay, 2),
@@ -292,13 +319,23 @@ class CleancloudClient:
                 if not text:
                     return None
                 try:
-                    return response.json()
+                    data = response.json()
                 except ValueError:
                     return text
+                # CleanCloud returns 200 + {"error": "..."} for some
+                # parameter validation failures. Surface them as a typed
+                # exception so callers don't have to inspect shapes.
+                if isinstance(data, dict) and isinstance(data.get("error"), str):
+                    raise CleanCloudAPIError(
+                        f"CleanCloud error: {data['error']}",
+                        http_status=response.status_code,
+                        body=data,
+                    )
+                return data
 
             try:
                 self._raise_for_status(response)
-            except CleancloudRateLimitError as exc:
+            except CleanCloudRateLimitError as exc:
                 last_exc = exc
                 if attempt < self._max_retries:
                     delay = _retry_delay(attempt, exc.retry_after)
@@ -306,10 +343,9 @@ class CleancloudClient:
                     await asyncio.sleep(delay)
                     continue
                 raise
-            except (CleancloudAPIError, CleancloudAuthError,
-                    CleancloudNotFoundError):
+            except (CleanCloudAPIError, CleanCloudAuthError, CleanCloudNotFoundError):
                 raise
-            except CleancloudError as exc:
+            except CleanCloudError as exc:
                 last_exc = exc
                 if attempt < self._max_retries:
                     await asyncio.sleep(_retry_delay(attempt))
@@ -331,7 +367,7 @@ class CleancloudClient:
 
         for matcher, exc_cls, msg_fn in _STATUS_DISPATCH:
             if matcher(response.status_code):
-                if exc_cls is CleancloudRateLimitError:
+                if exc_cls is CleanCloudRateLimitError:
                     raise exc_cls(
                         msg_fn(response),
                         http_status=response.status_code,
@@ -347,21 +383,162 @@ class CleancloudClient:
                 )
 
         # Fallback for any 3xx or other non-2xx we haven't classified.
-        raise CleancloudAPIError(
-            f"Cleancloud returned HTTP {response.status_code}",
+        raise CleanCloudAPIError(
+            f"CleanCloud returned HTTP {response.status_code}",
             http_status=response.status_code,
             request_id=request_id,
             body=body,
         )
 
-    # ----- Resource methods ---------------------------------------------------
+    # ----- Resource methods (CleanCloud public endpoints) ---------------------
     #
-    # Add one method per API endpoint, grouped by resource. Pattern:
-    #   async def find_<resources>(self, ...) -> Any
-    #   async def get_<resource>(self, id: int) -> Any
-    #   async def create_<resource>(self, ...) -> Any
-    #   async def update_<resource>(self, id: int, ...) -> Any
+    # All endpoints POST to /api/<name> with api_token + params in JSON body.
+    # See https://cleancloudapp.com/api for the canonical documentation.
     #
-    # For list endpoints that may have many pages, add an iter_<resources>()
-    # async generator that auto-paginates — see practicepanther_mcp.client for
-    # the canonical _iter_pages helper pattern.
+    # Endpoint reference (each takes the documented param dict; we surface
+    # only the most commonly needed tools — see server.py):
+    #
+    #   getOrders        -> list orders (filters: status, customerID, since)
+    #   getOrderSummary  -> order count + total for store/customer/date range
+    #   getInvoices      -> list invoices (filters: customerID, since)
+    #   getPayments      -> list payments (filters: customerID, since)
+    #   getCustomer      -> single customer by customerID
+    #   getBusinessAccounts -> list B2B accounts (lookup names by ID)
+    #   dates-get        -> available pickup/delivery slots
+    #   repeat-pickup-get  -> list repeat pickups for customer
+    #   repeat-pickup-delete -> cancel a repeat pickup
+    #   loginCustomer    -> customer login (returns token + customer data)
+    #   addOrder         -> create new order
+
+    async def get_orders(
+        self,
+        *,
+        customer_id: str | None = None,
+        status: str | None = None,
+        since: str | None = None,
+        store_id: str | None = None,
+    ) -> Any:
+        """List orders, optionally filtered.
+
+        Args:
+            customer_id: Filter to a specific customer.
+            status: Order status filter (e.g. ``"ready"``, ``"in-progress"``,
+                ``"completed"``). Status strings are CleanCloud-specific;
+                see their dashboard for the canonical list.
+            since: ISO date or unix timestamp filter (``"YYYY-MM-DD"`` or
+                ``"YYYY-MM-DD HH:MM:SS"``); returns orders since that point.
+            store_id: Restrict to a specific store (multi-store accounts).
+        """
+        params: dict[str, Any] = {
+            "customerID": customer_id,
+            "status": status,
+            "since": since,
+            "storeID": store_id,
+        }
+        return await self._request("getOrders", params)
+
+    async def get_order_summary(
+        self,
+        *,
+        customer_id: str | None = None,
+        store_id: str | None = None,
+        since: str | None = None,
+    ) -> Any:
+        """Aggregate order count + total for a customer/store/date range.
+
+        Useful for "how many orders has this customer placed this month?"
+        or "what's the weekly revenue at store 3?" without pulling every
+        individual order.
+        """
+        params: dict[str, Any] = {
+            "customerID": customer_id,
+            "storeID": store_id,
+            "since": since,
+        }
+        return await self._request("getOrderSummary", params)
+
+    async def get_invoices(
+        self,
+        *,
+        customer_id: str | None = None,
+        since: str | None = None,
+        store_id: str | None = None,
+    ) -> Any:
+        """List invoices (paid + unpaid)."""
+        params: dict[str, Any] = {
+            "customerID": customer_id,
+            "since": since,
+            "storeID": store_id,
+        }
+        return await self._request("getInvoices", params)
+
+    async def get_payments(
+        self,
+        *,
+        customer_id: str | None = None,
+        since: str | None = None,
+        store_id: str | None = None,
+    ) -> Any:
+        """List payments (settled transactions)."""
+        params: dict[str, Any] = {
+            "customerID": customer_id,
+            "since": since,
+            "storeID": store_id,
+        }
+        return await self._request("getPayments", params)
+
+    async def get_customer(self, customer_id: str) -> Any:
+        """Look up a single customer by their CleanCloud customer ID.
+
+        Returns the customer record with preferences (starch, detergent,
+        shirt presentation, etc.) and contact details.
+        """
+        if not customer_id:
+            raise CleanCloudAPIError("customerID is required for getCustomer")
+        return await self._request("getCustomer", {"customerID": customer_id})
+
+    async def get_business_accounts(self) -> Any:
+        """List B2B business accounts (corporate clients with net terms).
+
+        Use this to map a business ID returned by getCustomer to its
+        readable name.
+        """
+        return await self._request("getBusinessAccounts")
+
+    async def dates_get(
+        self,
+        *,
+        store_id: str | None = None,
+        days: int | None = None,
+    ) -> Any:
+        """Available pickup/delivery dates and time slots.
+
+        Args:
+            store_id: Restrict to a specific store (multi-store accounts).
+            days: How many days ahead to fetch (defaults to CleanCloud's
+                server-side default).
+        """
+        params: dict[str, Any] = {"storeID": store_id, "days": days}
+        return await self._request("dates-get", params)
+
+    async def repeat_pickup_get(self, customer_id: str) -> Any:
+        """List the customer's standing repeat pickups (weekly wash-and-fold)."""
+        if not customer_id:
+            raise CleanCloudAPIError("customerID is required for repeat-pickup-get")
+        return await self._request("repeat-pickup-get", {"customerID": customer_id})
+
+    async def login_customer(
+        self,
+        *,
+        email: str,
+        password: str,
+    ) -> Any:
+        """Customer login (returns session token + customer record).
+
+        Use sparingly — preferred flow is for the customer to log in via
+        the CleanCloud web/mobile portal and the token to be passed back.
+        """
+        return await self._request(
+            "loginCustomer",
+            {"customerEmail": email, "customerPassword": password},
+        )

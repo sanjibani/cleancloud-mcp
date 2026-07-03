@@ -33,6 +33,7 @@ The audit sink defaults to stderr. Override via env var::
 This module is intentionally dependency-free (stdlib only) so it works in
 every MCP without adding to pyproject.toml dependencies.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -54,6 +55,8 @@ _REDACT_KEYS: frozenset[str] = frozenset(
         "password",
         "api_key",
         "apikey",
+        "api_token",
+        "apitoken",
         "secret",
         "token",
         "access_token",
@@ -121,8 +124,23 @@ class _AuditRecord:
         self._is_error = False
         self._error_type: str | None = None
 
-    def set_result(self, result: str) -> None:
-        self._result_size = len(result.encode("utf-8"))
+    def set_result(self, result: Any) -> None:
+        """Record the size of the result payload.
+
+        Accepts any JSON-serializable value (string, dict, list, etc.) so the
+        caller doesn't have to pre-serialize. Uses ``json.dumps`` to measure
+        byte length consistently with how the value will be logged.
+        """
+        if isinstance(result, (bytes, bytearray)):
+            self._result_size = len(result)
+        elif isinstance(result, str):
+            self._result_size = len(result.encode("utf-8"))
+        else:
+            try:
+                self._result_size = len(json.dumps(result, default=str).encode("utf-8"))
+            except (TypeError, ValueError):
+                # Last-resort: don't break the tool on weird objects.
+                self._result_size = 0
 
     def set_error(self, exc: BaseException) -> None:
         self._is_error = True
@@ -144,11 +162,7 @@ class _AuditRecord:
 
 
 def _utc_now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 @contextmanager

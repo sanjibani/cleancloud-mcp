@@ -1,4 +1,4 @@
-"""Cleancloud exceptions — typed hierarchy with structured context.
+"""CleanCloud exceptions — typed hierarchy with structured context.
 
 Pattern: stripe-python / boto3 — every error carries structured fields
 (http_status, error_code, request_id) so callers can branch on cause, not
@@ -6,13 +6,14 @@ just message text. The base class is never raised directly.
 
 Add or rename subclasses to match the upstream API's failure modes.
 """
+
 from __future__ import annotations
 
 from typing import Any
 
 
-class CleancloudError(Exception):
-    """Base exception for all Cleancloud client errors.
+class CleanCloudError(Exception):
+    """Base exception for all CleanCloud client errors.
 
     Subclasses set a default ``http_status`` and may add their own structured
     fields. Never raise this directly — raise the most specific subclass.
@@ -44,19 +45,19 @@ class CleancloudError(Exception):
         return f"{type(self).__name__}({', '.join(parts)})"
 
 
-class CleancloudAuthError(CleancloudError):
+class CleanCloudAuthError(CleanCloudError):
     """401 (bad/expired token) or 403 (insufficient scope)."""
 
     http_status = 401
 
 
-class CleancloudNotFoundError(CleancloudError):
+class CleanCloudNotFoundError(CleanCloudError):
     """404 — resource doesn't exist or you don't have access."""
 
     http_status = 404
 
 
-class CleancloudRateLimitError(CleancloudError):
+class CleanCloudRateLimitError(CleanCloudError):
     """429 — rate limit hit. Includes ``retry_after`` if the server sent one."""
 
     http_status = 429
@@ -72,14 +73,14 @@ class CleancloudRateLimitError(CleancloudError):
         self.retry_after = retry_after
 
 
-class CleancloudAPIError(CleancloudError):
+class CleanCloudAPIError(CleanCloudError):
     """5xx or other non-2xx response that wasn't caught by a more specific
     exception. Caller may retry after a backoff."""
 
     http_status = 500
 
 
-class CleancloudConnectionError(CleancloudError):
+class CleanCloudConnectionError(CleanCloudError):
     """Network-level failure (DNS, TCP, TLS). Distinct from HTTP errors so
     callers can retry transient connectivity issues."""
 

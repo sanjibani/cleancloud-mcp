@@ -4,25 +4,28 @@ NOTE: ``__version__`` is defined BEFORE any subpackage import. ``client.py``
 imports ``from . import __version__`` (for the User-Agent header) so the
 version must be resolvable at the moment ``client`` is loaded.
 """
+
 __version__ = "0.1.0"
 
-from .client import CleancloudClient
+from .client import CleanCloudClient
 from .exceptions import (
-    CleancloudAPIError,
-    CleancloudAuthError,
-    CleancloudConnectionError,
-    CleancloudNotFoundError,
-    CleancloudRateLimitError,
+    CleanCloudAPIError,
+    CleanCloudAuthError,
+    CleanCloudConnectionError,
+    CleanCloudError,
+    CleanCloudNotFoundError,
+    CleanCloudRateLimitError,
 )
 from .server import main, mcp
 
 __all__ = [
-    "CleancloudAPIError",
-    "CleancloudAuthError",
-    "CleancloudClient",
-    "CleancloudConnectionError",
-    "CleancloudNotFoundError",
-    "CleancloudRateLimitError",
+    "CleanCloudAPIError",
+    "CleanCloudAuthError",
+    "CleanCloudClient",
+    "CleanCloudConnectionError",
+    "CleanCloudError",
+    "CleanCloudNotFoundError",
+    "CleanCloudRateLimitError",
     "main",
     "mcp",
 ]
